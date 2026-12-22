@@ -94,4 +94,22 @@ expect(ExpandedFrameGeometry.fittedFrame(
     visibleFrame: mainScreen) == CGRect(x: 500, y: 0, width: 190, height: 880),
     "fitted height should stop at the bottom of the visible frame")
 
+let secondary = CGRect(x: -1280, y: 40, width: 1280, height: 760)
+expect(ExpandedFrameGeometry.targetFrame(
+    collapsedFrame: CGRect(x: -155, y: 60, width: 120, height: 30),
+    savedExpandedFrame: expanded, snappedEdge: nil, visibleFrame: secondary)
+    == CGRect(x: -300, y: 40, width: 300, height: 560),
+    "expanding near a lower corner must keep the whole note accessible")
+expect(ExpandedFrameGeometry.collapsedTargetFrame(
+    currentFrame: expanded, collapsedWidth: 1800, barHeight: 30,
+    snappedEdge: .right, visibleFrame: mainScreen)
+    == CGRect(x: 0, y: 780, width: 1470, height: 30),
+    "a long title must leave the expand control on screen")
+expect(ExpandedFrameGeometry.constrained(secondary, to: mainScreen).minX == 0,
+       "recover a window from a detached display")
+expect(ExpandedFrameGeometry.fittedFrame(
+    currentFrame: CGRect(x: 1210, y: 50, width: 200, height: 90),
+    size: CGSize(width: 360, height: 90), visibleFrame: mainScreen).maxX == 1470,
+    "a growing todo must not hide its delete buttons offscreen")
+
 print("StickyNotes geometry checks passed: \(checks)")

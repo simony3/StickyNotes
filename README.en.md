@@ -36,7 +36,7 @@ drag it near the left/right screen edge to snap flush, with the edge-side corner
   - 🪟 Normal window — behaves like a regular app
   - 🖥 Pinned to desktop — sinks to the desktop layer, sticking to the wallpaper like a widget without blocking anything
 - **History**: deleted notes are automatically archived by date; browse day by day and restore with one click
-- **Collapsed notes**: collapse a note into a single title bar — the title comes from the first line and is never truncated; todo notes show completion progress (e.g. `2/4`); collapsed state persists across restarts
+- **Collapsed notes**: collapse a note into a single title bar — the first line fits in full unless it exceeds the display width; todo notes show completion progress (e.g. `2/4`); collapsed state persists across restarts
 - **Edge snapping**: drag a collapsed bar near the left/right screen edge to snap flush — the edge-side corners turn square (as if "cut off" by the screen), with trackpad haptic feedback; release to settle smoothly
 - **Checkable preview**: in text-note preview mode, the checkboxes rendered from `- [ ]` are directly clickable, and the source text stays in sync
 - **Highlighter**: drag across text to mark it just like a real highlighter — works in both text and todo notes; backspace erases character by character, the highlight color matches each note's theme, and highlights persist, follow your edits, and stay visible in preview mode
@@ -71,6 +71,8 @@ open /Applications/StickyNotes.app
 | Edit / preview | ✏️ / 👁 button in the top bar |
 | Collapse / expand | Collapse button at the far right of the top bar |
 | Edge snap | Drag a collapsed bar near the left/right screen edge (snaps within 16pt, drag away to release) |
+| Add todos | Click the blank space below the list or press Return in an unfinished row. Press Return again on an empty row to finish, or Esc to discard the draft. |
+| Undo a todo deletion | Press `⌘Z` in the note to restore the item and its formatting. |
 | Check off todos | Click the checkbox in a todo note; clicking `- [ ]` boxes in text-note preview works too |
 | Highlighter | Top-bar highlighter button or `⌘⇧H` to enter the mode: drag to paint, click to place the caret, backspace to erase, Esc to exit; the right-click menu erases the selection or clears all highlights |
 | Delete note | ✕ at the top left (archived into history, recoverable) |

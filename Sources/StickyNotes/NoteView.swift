@@ -83,6 +83,7 @@ struct NoteView: View {
     var onNewNote: (NoteKind) -> Void
     var onToggleCollapse: () -> Void
     var onTodoHeight: (CGFloat) -> Void
+    var onRemoveTodo: (Int) -> Void
 
     @State private var hovering = false
     @State private var eraseAllToken = 0
@@ -149,6 +150,7 @@ struct NoteView: View {
         }
         .padding(.horizontal, 9)
         .frame(height: 30)
+        .help(note.isCollapsed ? note.title : "拖动顶栏移动便签")
         .background {
             ZStack {
                 Color(nsColor: note.theme.bar).opacity(0.5)
@@ -173,7 +175,7 @@ struct NoteView: View {
                     .background(Circle().fill(ink.opacity(hovering ? 0.08 : 0.04)))
             }
             .buttonStyle(.plain)
-            .help("删除这张便签")
+            .help("关闭便签，有内容时移入历史")
 
             // 新建按钮 (弹出类型选择)
             Menu {
@@ -198,13 +200,13 @@ struct NoteView: View {
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(ink.opacity(0.75))
                     .lineLimit(1)
-                    .fixedSize()   // 强制完整显示, 永不省略成 "..."
+                    .truncationMode(.tail)
                     .padding(.leading, 2)
                     // 折叠条几乎全是标题, 不放行点击就落不到背景的 WindowDragArea 上
                     .allowsHitTesting(false)
             }
 
-            Spacer()
+            Spacer(minLength: 0)
 
             if !note.isCollapsed && hovering && compact {
                 // 窄便签放不下一排色点, 颜色和窗口模式收进一个菜单;
@@ -289,7 +291,7 @@ struct NoteView: View {
                 }
 
                 Button {
-                    withAnimation(.easeOut(duration: 0.18)) { note.highlighterMode.toggle() }
+                    withAnimation(.easeOut(duration: 0.18)) { note.setHighlighter(!note.highlighterMode) }
                 } label: {
                     Image(systemName: "highlighter")
                         .font(.system(size: 10, weight: .medium))
@@ -304,8 +306,7 @@ struct NoteView: View {
             // 编辑/预览切换 (折叠时隐藏)
             if !note.isCollapsed {
                 Button {
-                    note.highlighterMode = false
-                    withAnimation(.easeInOut(duration: 0.2)) { note.isPreview.toggle() }
+                    withAnimation(.easeInOut(duration: 0.2)) { note.setPreview(!note.isPreview) }
                 } label: {
                     Image(systemName: note.isPreview ? "pencil" : "eye")
                         .font(.system(size: 10, weight: .medium))
@@ -314,20 +315,19 @@ struct NoteView: View {
                         .contentTransition(.symbolEffect(.replace))
                 }
                 .buttonStyle(.plain)
-                .help(note.isPreview ? "回到编辑" : "预览 (只读干净视图)")
+                .help(note.isPreview ? "回到编辑" : "预览（仍可勾选任务）")
             }
 
             // 折叠/展开
-            Button {
-                note.highlighterMode = false
-                onToggleCollapse()
-            } label: {
+            Button(action: onToggleCollapse) {
                 Image(systemName: note.isCollapsed
                     ? "rectangle.expand.vertical" : "rectangle.compress.vertical")
                     .font(.system(size: 10, weight: .medium))
                     .foregroundStyle(ink.opacity(hovering ? 0.55 : 0.22))
                     .frame(width: 17, height: 17)
+                    .contentShape(Rectangle())
             }
+            .fixedSize()
             .buttonStyle(.plain)
             .help(note.isCollapsed ? "展开便签" : "折叠成一行标题")
         }
@@ -356,7 +356,7 @@ struct NoteView: View {
     private var content: some View {
         if note.kind == .todo {
             TodoListView(note: note, readOnly: note.isPreview, highlighterMode: highlighterMode,
-                         onContentHeight: onTodoHeight)
+                         onContentHeight: onTodoHeight, onRemoveTodo: onRemoveTodo)
         } else if note.isPreview {
             ScrollView {
                 MarkdownText(source: note.text, highlights: note.highlights,
@@ -905,7 +905,7 @@ struct HighlightableLine: NSViewRepresentable {
     let painting: Bool    // 荧光笔模式: 只读 + 可涂
     let editable: Bool    // 平时: 可以直接改字
     var onEdit: (String) -> Void
-    var onExitMode: () -> Void
+    var onModeChange: (Bool) -> Void
     var onReturn: () -> Void = {}
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
@@ -930,7 +930,7 @@ struct HighlightableLine: NSViewRepresentable {
         tv.onErase = { [weak c] in c?.erase($0) }
         tv.onEraseSelection = { [weak c] in c?.eraseSelection($0) }
         tv.onEraseAll = { [weak c] in c?.eraseAll() }
-        tv.onModeChange = { [weak c] enabled in if !enabled { c?.parent.onExitMode() } }
+        tv.onModeChange = { [weak c] enabled in c?.parent.onModeChange(enabled) }
         tv.hasHighlight = { [weak c] in c?.hasHighlight(in: $0) ?? false }
         tv.onToggleBold = { [weak c] in c?.toggleBold($0) }
         tv.isBold = { [weak c] in c?.isBoldSelection($0) ?? false }
@@ -969,7 +969,7 @@ struct HighlightableLine: NSViewRepresentable {
         func textView(_ textView: NSTextView, shouldChangeTextIn range: NSRange,
                       replacementString: String?) -> Bool {
             guard parent.editable, !parent.painting else { return false }
-            return replacementString?.contains("\n") != true
+            return replacementString?.contains(where: { $0.isNewline }) != true
         }
 
         /// 回车不换行, 交给外面在这一条下方开新行; 输入法选词时的回车不走这里
@@ -1014,7 +1014,8 @@ struct HighlightableLine: NSViewRepresentable {
                 tv.setSelectedRange(
                     NSRange(location: min(caret, (parent.text as NSString).length), length: 0))
             }
-            let full = NSRange(location: 0, length: (parent.text as NSString).length)
+            guard !tv.hasMarkedText(), tv.string == parent.text else { return }
+            let full = NSRange(location: 0, length: tv.string.utf16.count)
             tv.textStorage?.setAttributes([
                 .font: NSFont.systemFont(ofSize: 14),
                 .foregroundColor: parent.theme.text.withAlphaComponent(parent.done ? 0.4 : 1),
@@ -1113,47 +1114,36 @@ struct TodoListView: View {
     @ObservedObject var note: Note
     var readOnly: Bool = false   // 预览模式: 隐藏添加/删除, 文字不可编辑
     var highlighterMode: Bool = false
-    var onContentHeight: (CGFloat) -> Void = { _ in }
-    @State private var newItemText = ""
+    var onContentHeight: (CGFloat) -> Void
+    var onRemoveTodo: (Int) -> Void
     @FocusState private var addFieldFocused: Bool
-    /// 新行插在第几条前面; nil = 没开新行
-    @State private var draftIndex: Int?
 
-    /// 荧光笔模式下待办同样是只读的
     private var locked: Bool { readOnly || highlighterMode }
 
-    private enum Row: Hashable { case item(Int), draft }
-
-    /// 清单空着时新行常驻, 否则只在回车或点底部空白后出现
     private var draftAt: Int? {
         guard !locked else { return nil }
         let count = note.todoItems.count
-        if let draftIndex { return min(draftIndex, count) }
+        if let index = note.draftIndex { return min(index, count) }
         return count == 0 ? 0 : nil
     }
 
-    private var rows: [Row] {
-        var rows = note.todoItems.indices.map(Row.item)
-        // 新行用固定 id, 连续输入时它往下挪也还是同一个输入框, 焦点不会丢
-        if let at = draftAt { rows.insert(.draft, at: at) }
-        return rows
-    }
-
     private func openDraft(at index: Int) {
-        newItemText = ""
-        draftIndex = index
+        note.draftIndex = index
         DispatchQueue.main.async { addFieldFocused = true }
     }
 
-    private func closeDraft() {
-        newItemText = ""
-        draftIndex = nil
+    private func cancelDraft() {
+        note.draftText = ""
+        note.draftIndex = nil
         addFieldFocused = false
     }
 
-    private func commitDraft() {
-        guard let at = draftAt else { return }
-        withAnimation(.spring(duration: 0.3)) { note.insertTodo(newItemText, at: at) }
+    private func submitDraft() {
+        guard !note.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              let at = draftAt else { cancelDraft(); return }
+        let count = note.todoItems.count
+        withAnimation(.spring(duration: 0.3)) { note.finishDraft() }
+        openDraft(at: at + (note.todoItems.count - count))
     }
 
     private var accent: Color { Color(nsColor: note.theme.accent) }
@@ -1167,11 +1157,10 @@ struct TodoListView: View {
 
     /// 让最长那条恰好单行放下的窗口宽度; 超过上限就交给换行
     static func fittingWidth(for note: Note) -> CGFloat {
-        let textWidth = note.todoItems.indices.map { index -> CGFloat in
-            guard let range = note.todoContentRange(index) else { return 0 }
-            let font = note.bolds.covers(range)
+        let textWidth = note.todoItems.map { item -> CGFloat in
+            let font = note.bolds.covers(item.contentRange)
                 ? NSFont.boldSystemFont(ofSize: 14) : NSFont.systemFont(ofSize: 14)
-            return ((note.text as NSString).substring(with: range) as NSString)
+            return (item.text as NSString)
                 .size(withAttributes: [.font: font]).width
         }.max() ?? 0
         // 勾选框 | 文字 | Spacer | 删除, 相邻两项之间各隔一个 spacing
@@ -1180,34 +1169,55 @@ struct TodoListView: View {
         return min(max(NoteWindowController.minWidth, ceil(textWidth) + chrome + 2), 360)
     }
 
+    private enum Row: Identifiable {
+        case item(TodoItem), draft
+
+        var id: UUID? {
+            if case let .item(item) = self { return item.id }
+            return nil
+        }
+    }
+
+    private var rows: [Row] {
+        var result = note.todoItems.map(Row.item)
+        if let at = draftAt { result.insert(.draft, at: at) }
+        return result
+    }
+
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 3) {
-                let items = note.todoItems
-                ForEach(rows, id: \.self) { row in
-                    switch row {
-                    case .item(let index): todoRow(index: index, item: items[index])
-                    case .draft: draftRow
+        ScrollViewReader { proxy in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 3) {
+                    ForEach(rows) { row in
+                        switch row {
+                        case .item(let item): todoRow(item: item)
+                        case .draft: draftRow.id("draft")
+                        }
+                    }
+                    // 保留底部留白，点这里可以在全部完成后继续追加。
+                    if !locked && draftAt == nil {
+                        Color.clear
+                            .frame(maxWidth: .infinity)
+                            .frame(height: Self.padding - 3)
+                            .contentShape(Rectangle())
+                            .onTapGesture { openDraft(at: note.todoItems.count) }
+                            .help("点击添加待办")
                     }
                 }
-
-                // 底部留白: 点一下在末尾开新行 (全部打勾后没有能回车的条目, 靠这里追加)
-                if !locked && draftAt == nil {
-                    Color.clear
-                        .frame(maxWidth: .infinity)
-                        .frame(height: Self.padding - 3)
-                        .contentShape(Rectangle())
-                        .onTapGesture { openDraft(at: items.count) }
-                }
+                .padding([.horizontal, .top], Self.padding)
+                .padding(.bottom, !locked && draftAt == nil ? 0 : Self.padding)
+                .background(OverlayScrollers())
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { onContentHeight($0) }
             }
-            .padding([.horizontal, .top], Self.padding)
-            .padding(.bottom, !locked && draftAt == nil ? 0 : Self.padding)
-            .background(OverlayScrollers())
-            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { onContentHeight($0) }
+            .scrollIndicators(note.manualHeight ? .automatic : .never)
+            .onChange(of: draftAt) {
+                if draftAt != nil { proxy.scrollTo("draft") }
+            }
         }
-        // 高度自动时窗口恰好装下内容, 滚动条只会在展开动画途中闪一下
-        .scrollIndicators(note.manualHeight ? .automatic : .never)
-        .onChange(of: locked) { if locked { closeDraft() } }
+        .onAppear { if draftAt != nil { addFieldFocused = true } }
+        .onChange(of: addFieldFocused) {
+            if !addFieldFocused { note.finishDraft() }
+        }
     }
 
     private var draftRow: some View {
@@ -1216,35 +1226,35 @@ struct TodoListView: View {
                 .font(.system(size: 14))
                 .foregroundStyle(ink.opacity(0.3))
                 .frame(width: Self.checkWidth)
-            TextField("添加待办", text: $newItemText)
+            TextField("添加待办", text: $note.draftText)
                 .textFieldStyle(.plain)
                 .font(.system(size: 14))
                 .foregroundStyle(ink)
                 .focused($addFieldFocused)
-                .onSubmit {
-                    // 空行回车 = 结束连续输入
-                    guard !newItemText.trimmingCharacters(in: .whitespaces).isEmpty,
-                          let at = draftAt else { closeDraft(); return }
-                    commitDraft()
-                    openDraft(at: at + 1)
-                }
-                .onExitCommand { closeDraft() }
-                .onChange(of: addFieldFocused) {
-                    // 点到别处: 写了字就留下, 没写就收起
-                    guard !addFieldFocused, draftIndex != nil else { return }
-                    commitDraft()
-                    closeDraft()
-                }
+                .onSubmit(submitDraft)
+                .onExitCommand(perform: cancelDraft)
         }
         .padding(.vertical, 4)
     }
 
-    @ViewBuilder
-    private func todoRow(index: Int, item: TodoItem) -> some View {
+    // 提交草稿可能把后面的行推移一位，按原 ID 找回用户实际点中的条目。
+    private func performOnItem(_ item: TodoItem, action: (Int) -> Void) {
+        note.finishDraft()
+        guard let index = note.todoItems.firstIndex(where: { $0.id == item.id }) else { return }
+        action(index)
+    }
+
+    private func toggle(_ item: TodoItem) {
+        performOnItem(item) { index in
+            withAnimation(.spring(duration: 0.3)) { note.toggleTodo(index) }
+        }
+    }
+
+    private func todoRow(item: TodoItem) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: Self.spacing) {
             // 勾选框
             Button {
-                withAnimation(.spring(duration: 0.3)) { note.toggleTodo(index) }
+                toggle(item)
             } label: {
                 Image(systemName: item.done ? "checkmark.square.fill" : "square")
                     .font(.system(size: 14))
@@ -1254,49 +1264,52 @@ struct TodoListView: View {
             }
             .buttonStyle(.plain)
             .disabled(highlighterMode)
+            .accessibilityLabel(item.done ? "取消完成" : "标记完成")
 
             // 三种状态都走同一个视图, 高亮才能一直看得见
-            if let range = note.todoContentRange(index) {
-                HighlightableLine(
-                    text: item.text,
-                    baseOffset: range.location,
-                    highlights: $note.highlights,
-                    bolds: $note.bolds,
-                    theme: note.theme,
-                    done: item.done,
-                    painting: highlighterMode,
-                    editable: !locked,
-                    onEdit: { note.setTodoText(index, $0) },
-                    onExitMode: { note.highlighterMode = false },
-                    onReturn: { openDraft(at: index + 1) })
-                    .onTapGesture {
-                        // 已完成的那条是只读的, 点击会落到这里: 点文字取消勾选
-                        guard !locked, item.done else { return }
-                        withAnimation(.spring(duration: 0.3)) { note.toggleTodo(index) }
+            HighlightableLine(
+                text: item.text,
+                baseOffset: item.contentRange.location,
+                highlights: $note.highlights,
+                bolds: $note.bolds,
+                theme: note.theme,
+                done: item.done,
+                painting: highlighterMode,
+                editable: !locked,
+                onEdit: { value in
+                    if let index = note.todoItems.firstIndex(where: { $0.id == item.id }) {
+                        note.setTodoText(index, value)
                     }
-                    // NSViewRepresentable 没有文字基线, firstTextBaseline 会退化成
-                    // 按底边对齐导致勾选框和文字错位, 手动给出第一行基线位置
-                    .alignmentGuide(.firstTextBaseline) { _ in
-                        NSFont.systemFont(ofSize: 14).ascender
-                    }
-            } else {
-                Text(item.text).font(.system(size: 14)).foregroundStyle(ink)
-            }
+                },
+                onModeChange: note.setHighlighter,
+                onReturn: {
+                    performOnItem(item) { openDraft(at: $0 + 1) }
+                })
+                .onTapGesture {
+                    guard !locked, item.done else { return }
+                    toggle(item)
+                }
+                .alignmentGuide(.firstTextBaseline) { _ in
+                    NSFont.systemFont(ofSize: 14).ascender
+                }
 
             Spacer(minLength: 0)
 
             // 删除这一条 (预览/荧光笔模式下隐藏)
             if !locked {
                 Button {
-                    withAnimation(.spring(duration: 0.3)) { note.removeTodo(index) }
+                    performOnItem(item) { index in
+                        withAnimation(.spring(duration: 0.3)) { onRemoveTodo(index) }
+                    }
                 } label: {
                     Image(systemName: "xmark")
                         .font(.system(size: 8, weight: .bold))
                         .foregroundStyle(ink.opacity(0.18))
-                        .frame(width: Self.deleteWidth)
+                        .frame(width: Self.deleteWidth, height: 18)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .help("删除这一条")
+                .help("删除这一条（⌘Z 撤销）")
             }
         }
         .padding(.vertical, 4)

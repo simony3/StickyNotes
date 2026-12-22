@@ -14,6 +14,10 @@ let package = Package(
             dependencies: ["StickyNotesGeometry"],
             path: "Sources/StickyNotes"
         ),
+        .testTarget(
+            name: "StickyNotesTests",
+            dependencies: ["StickyNotes"]
+        ),
         .executableTarget(
             name: "StickyNotesGeometryChecks",
             dependencies: ["StickyNotesGeometry"],

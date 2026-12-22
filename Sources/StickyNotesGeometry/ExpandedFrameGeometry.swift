@@ -8,6 +8,14 @@ public enum ExpandedFrameSnapEdge {
 /// 计算折叠便签恢复为完整窗口时的目标位置。
 /// 左右吸附分别保持对应屏幕边缘不动。
 public enum ExpandedFrameGeometry {
+    public static func constrained(_ frame: CGRect, to visible: CGRect) -> CGRect {
+        let width = min(frame.width, visible.width)
+        let height = min(frame.height, visible.height)
+        return CGRect(x: max(visible.minX, min(frame.minX, visible.maxX - width)),
+                      y: max(visible.minY, min(frame.minY, visible.maxY - height)),
+                      width: width, height: height)
+    }
+
     /// 判断完整窗口当前是否贴近可见区域的左／右边缘。
     /// 折叠时重新检测，而不是依赖展开前已经清除的旧吸附状态。
     public static func snappedEdge(
@@ -46,11 +54,11 @@ public enum ExpandedFrameGeometry {
         case nil:
             preferredX = currentFrame.minX
         }
-        return CGRect(
+        return constrained(CGRect(
             x: preferredX,
             y: currentFrame.maxY - barHeight,
             width: collapsedWidth,
-            height: barHeight)
+            height: barHeight), to: visibleFrame)
     }
 
     /// 窗口按内容重定尺寸: 顶边不动, 贴着右边缘的保持右边缘, 其余保持左边缘。
@@ -62,11 +70,11 @@ public enum ExpandedFrameGeometry {
     ) -> CGRect {
         let height = min(size.height, max(120, currentFrame.maxY - visibleFrame.minY))
         let anchorRight = snappedEdge(for: currentFrame, visibleFrame: visibleFrame) == .right
-        return CGRect(
+        return constrained(CGRect(
             x: anchorRight ? currentFrame.maxX - size.width : currentFrame.minX,
             y: currentFrame.maxY - height,
             width: size.width,
-            height: height)
+            height: height), to: visibleFrame)
     }
 
     public static func targetFrame(
@@ -85,10 +93,10 @@ public enum ExpandedFrameGeometry {
             preferredX = collapsedFrame.minX
         }
 
-        return CGRect(
+        return constrained(CGRect(
             x: preferredX,
             y: collapsedFrame.maxY - savedExpandedFrame.height,
             width: savedExpandedFrame.width,
-            height: savedExpandedFrame.height)
+            height: savedExpandedFrame.height), to: visibleFrame)
     }
 }

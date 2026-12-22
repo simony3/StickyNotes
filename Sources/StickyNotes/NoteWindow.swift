@@ -58,7 +58,7 @@ final class NoteHostingView: NSHostingView<NoteView> {
         menu.addItem(.separator())
         let toggle = item(note.highlighterMode ? "退出荧光笔 (Esc)" : "荧光笔 (⌘⇧H)",
                           symbol: "highlighter") { [weak note] in
-            note?.highlighterMode.toggle()
+            if let note { note.setHighlighter(!note.highlighterMode) }
         }
         toggle.state = note.highlighterMode ? .on : .off
         menu.addItem(toggle)
@@ -148,7 +148,7 @@ final class NoteWindowController: NSWindowController, NSWindowDelegate {
         }
         window.onToggleHighlighter = { [weak note] in
             guard let note, !note.isCollapsed else { return }
-            note.highlighterMode.toggle()
+            note.setHighlighter(!note.highlighterMode)
         }
         window.onEscape = { [weak note] in
             guard let note, note.highlighterMode else { return false }
@@ -171,6 +171,9 @@ final class NoteWindowController: NSWindowController, NSWindowDelegate {
                     self?.todoContentHeight = height
                     self?.fitToContent()
                 }
+            },
+            onRemoveTodo: { [weak window] index in
+                note.removeTodo(index, undoManager: window?.undoManager)
             }
         )
         let hosting = NoteHostingView(rootView: view)
@@ -217,6 +220,8 @@ final class NoteWindowController: NSWindowController, NSWindowDelegate {
     /// 折叠成一行标题 / 展开恢复原尺寸
     func toggleCollapse() {
         guard let window else { return }
+        note.finishDraft()
+        note.setHighlighter(false)
         if note.isCollapsed {
             // 展开定位需要知道折叠条来自哪一侧；必须在清除吸附状态前保存。
             let snappedEdge = note.snappedEdge
@@ -251,7 +256,7 @@ final class NoteWindowController: NSWindowController, NSWindowDelegate {
             note.snappedEdge = nil
         } else {
             note.expandedFrame = window.frame
-            if let visibleFrame = window.screen?.visibleFrame {
+            if let visibleFrame = window.screen?.visibleFrame ?? NSScreen.main?.visibleFrame {
                 let detectedEdge = ExpandedFrameGeometry.snappedEdge(
                     for: window.frame,
                     visibleFrame: visibleFrame)
@@ -274,14 +279,13 @@ final class NoteWindowController: NSWindowController, NSWindowDelegate {
     /// 内容被 MCP 等外部入口更新后，只重算折叠条宽度，不破坏折叠和吸附状态。
     func refreshCollapsedWidth(animated: Bool = true) {
         guard let window, note.isCollapsed else { return }
-        // 宽度完全跟随标题，无上限，保证标题完整显示。
+        // 过长的标题由 SwiftUI 截断，确保展开按钮始终可见。
         let font = NSFont.systemFont(ofSize: 12, weight: .semibold)
         let titleWidth = (note.title as NSString)
             .size(withAttributes: [.font: font]).width
-        // 52 = 内边距 + 展开按钮 + 呼吸感。
         let width = max(120, ceil(titleWidth) + 52)
         let target: CGRect
-        if let visibleFrame = window.screen?.visibleFrame {
+        if let visibleFrame = window.screen?.visibleFrame ?? NSScreen.main?.visibleFrame {
             let geometryEdge: ExpandedFrameSnapEdge?
             switch note.snappedEdge {
             case .left: geometryEdge = .left
@@ -345,13 +349,29 @@ final class NoteWindowController: NSWindowController, NSWindowDelegate {
         }
     }
 
+    func keepOnScreen() {
+        guard let window, let screen = window.screen ?? NSScreen.main else { return }
+        if note.isCollapsed {
+            refreshCollapsedWidth(animated: false)
+        } else {
+            let target = ExpandedFrameGeometry.constrained(window.frame, to: screen.visibleFrame)
+            if target != window.frame { window.setFrame(target, display: true) }
+            note.frame = window.frame
+        }
+    }
+
+    func windowDidResignKey(_ notification: Notification) {
+        note.finishDraft()
+    }
+
     private func confirmDelete() {
+        note.finishDraft()
         // 空便签直接删, 有内容先确认
         if !note.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             let alert = NSAlert()
-            alert.messageText = "删除这张便签?"
+            alert.messageText = "将这张便签移入历史？"
             alert.informativeText = "便签会归档到菜单栏的「历史便签」里, 可以随时查看或恢复。"
-            alert.addButton(withTitle: "删除")
+            alert.addButton(withTitle: "移入历史")
             alert.addButton(withTitle: "取消")
             alert.alertStyle = .warning
             guard alert.runModal() == .alertFirstButtonReturn else { return }

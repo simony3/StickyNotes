@@ -506,21 +506,21 @@ def _todo_items(text):
     """和 App 的 Note.todoItems 同一套解析: 每个非空行一条, [x]/[ ] 前缀表示完成状态。"""
     items = []
     for line in text.split("\n"):
-        t = line.strip(" \t")
+        t = line.lstrip(" \t")
         if not t:
             continue
-        if t.startswith(("[x] ", "[X] ")):
-            items.append((t[4:], True))
-        elif t.startswith("[ ] "):
-            items.append((t[4:], False))
-        else:
-            items.append((t, False))
+        done = t.startswith(("[x] ", "[X] "))
+        value = t[4:] if done or t.startswith("[ ] ") else t
+        items.append((value.strip(" \t"), done))
     return items
 
 
 def _todo_match_problem(items, needle):
     """和 App 的 Note.todoIndex(matching:) 同一套规则, 能唯一点名时返回 None。"""
-    if any(text == needle for text, _ in items):
+    exact = sum(text == needle for text, _ in items)
+    if exact > 1:
+        return "「{}」有多条同名待办，请先区分条目".format(needle)
+    if exact == 1:
         return None
     hits = [text for text, _ in items if needle.lower() in text.lower()]
     if len(hits) == 1:

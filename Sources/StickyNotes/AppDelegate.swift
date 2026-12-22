@@ -6,6 +6,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
     private var controllers: [UUID: NoteWindowController] = [:]
     private var historyWindow: NSWindow?
+    private var pendingURLs: [URL] = []
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // 单实例保护: 如果已经有一份在运行, 激活它并退出自己
@@ -18,10 +19,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
+        let store = NoteStore.shared
+        do {
+            try store.load()
+        } catch {
+            let alert = NSAlert()
+            alert.messageText = "便签数据读取失败，已停止启动"
+            alert.informativeText = error.localizedDescription + "\n原文件已保留，请检查文件或从备份恢复。"
+            alert.runModal()
+            NSApp.terminate(nil)
+            return
+        }
+        store.onWriteError = { error in
+            let alert = NSAlert()
+            alert.messageText = "未能保存便签，请检查磁盘空间和文件权限"
+            alert.informativeText = error.localizedDescription
+            alert.runModal()
+        }
         setupStatusItem()
+        store.notes.forEach(showWindow)
+        let openingURL = !pendingURLs.isEmpty
+        pendingURLs.forEach(handleURL)
+        pendingURLs.removeAll()
 
-        NoteStore.shared.load()
-        if NoteStore.shared.notes.isEmpty {
+        if store.notes.isEmpty && !openingURL && !CommandLine.arguments.contains("--show-history") {
             // 第一次使用给欢迎教程, 之后弹类型选择
             if UserDefaults.standard.bool(forKey: "hasLaunchedBefore") {
                 promptNewNote()
@@ -29,8 +50,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 createWelcomeNote()
                 UserDefaults.standard.set(true, forKey: "hasLaunchedBefore")
             }
-        } else {
-            NoteStore.shared.notes.forEach(showWindow)
         }
 
         if CommandLine.arguments.contains("--show-history") {
@@ -38,8 +57,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    func applicationWillTerminate(_ notification: Notification) {
-        NoteStore.shared.saveNow()
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        let store = NoteStore.shared
+        guard store.isLoaded else { return .terminateNow }
+        store.notes.forEach { $0.finishDraft() }
+        return store.saveNow() ? .terminateNow : .terminateCancel
     }
 
     /// 在启动台/访达里再次点开 app 时:
@@ -157,7 +179,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var lastURLHandled = Date.distantPast
 
     func application(_ application: NSApplication, open urls: [URL]) {
-        for url in urls { handleURL(url) }
+        guard NoteStore.shared.isLoaded else {
+            pendingURLs.append(contentsOf: urls)
+            return
+        }
+        urls.forEach(handleURL)
     }
 
     private func handleURL(_ url: URL) {
@@ -169,8 +195,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         comps.queryItems?.forEach { q[$0.name] = $0.value }
         // 没改到东西也照常落盘回执, 调用方靠回执判断命令已处理完, 再去读最新数据
         defer {
-            NoteStore.shared.saveNow()
-            if let ack = q["ack"] { NoteStore.shared.writeAck(ack) }
+            if NoteStore.shared.saveNow(), let ack = q["ack"] { NoteStore.shared.writeAck(ack) }
         }
 
         switch url.host {
@@ -207,7 +232,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 controllers[id]?.applyMode()
             }
             if let preview = queryBool(q["preview"]) {
-                note.isPreview = preview
+                note.setPreview(preview)
             }
             if let collapsed = queryBool(q["collapsed"]), collapsed != note.isCollapsed {
                 controllers[id]?.toggleCollapse()
@@ -220,6 +245,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard let idStr = q["id"], let id = UUID(uuidString: idStr),
                   let note = NoteStore.shared.notes.first(where: { $0.id == id }),
                   note.kind == .todo else { return }
+            note.finishDraft()
             func values(_ name: String) -> [String] {
                 (comps.queryItems ?? []).filter { $0.name == name }.compactMap(\.value)
             }
@@ -292,7 +318,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return value.split(separator: ";").compactMap { pair in
             let parts = pair.split(separator: ",")
             guard parts.count == 2, let loc = Int(parts[0]), let len = Int(parts[1]),
-                  loc >= 0, len > 0, loc + len <= limit else { return nil }
+                  loc >= 0, len > 0, loc <= limit, len <= limit - loc else { return nil }
             return TextHighlight(NSRange(location: loc, length: len))
         }
     }
@@ -310,9 +336,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return CGFloat(number)
     }
 
+    func applicationDidChangeScreenParameters(_ notification: Notification) {
+        controllers.values.forEach { $0.keepOnScreen() }
+    }
+
     @objc private func showAll() {
         NSApp.activate(ignoringOtherApps: true)
         for controller in controllers.values {
+            controller.keepOnScreen()
             controller.window?.orderFront(nil)
             // 贴在桌面的便签临时浮上来露个脸, 3 秒后沉回桌面
             if controller.note.mode == .desktop {
@@ -367,7 +398,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func quit() {
-        NoteStore.shared.saveNow()
         NSApp.terminate(nil)
     }
 
@@ -381,6 +411,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             onNewNote: { [weak self] kind in self?.createNote(kind: kind) }
         )
         controller.window?.setFrame(note.frame, display: true)
+        controller.keepOnScreen()
         controllers[note.id] = controller
         // 淡入出现
         controller.window?.alphaValue = 0
@@ -395,10 +426,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func delete(_ note: Note) {
+        guard NoteStore.shared.archiveAndRemove(note) else { return }
         controllers[note.id]?.window?.orderOut(nil)
         controllers[note.id] = nil
-        NoteStore.shared.archive(note)   // 有内容的便签先归档进历史
-        NoteStore.shared.remove(note)
     }
 
     // MARK: 历史便签
@@ -424,16 +454,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// 把历史记录恢复成一张新便签
     private func restore(_ item: ArchivedNote) {
-        guard let archived = NoteStore.shared.unarchive(item.id) else { return }
         let cascade = CGFloat(controllers.count % 8) * 28
         let screen = NSScreen.main?.visibleFrame ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
-        let note = Note(
-            text: archived.text, kind: archived.kind, theme: archived.theme,
-            highlights: archived.highlights,
-            bolds: archived.bolds,
-            frame: CGRect(x: screen.midX - 140 + cascade, y: screen.midY - 20 - cascade,
-                          width: 280, height: 280))
-        NoteStore.shared.add(note)
+        let frame = CGRect(x: screen.midX - 140 + cascade, y: screen.midY - 20 - cascade,
+                           width: 280, height: 280)
+        guard let note = NoteStore.shared.restore(item.id, frame: frame) else { return }
         showWindow(note)
     }
 

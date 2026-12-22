@@ -195,7 +195,12 @@ extension Array where Element == TextHighlight {
 
 final class Note: ObservableObject, Identifiable, Codable {
     let id: UUID
-    @Published var text: String
+    @Published var text: String {
+        didSet { cachedTodos = nil }
+    }
+    private var cachedTodos: [TodoItem]?
+    @Published var draftText = ""
+    @Published var draftIndex: Int?
     @Published var theme: NoteTheme
     @Published var mode: NoteMode
     @Published var isPreview: Bool   // true = 渲染 Markdown, false = 编辑原文
@@ -243,12 +248,13 @@ final class Note: ObservableObject, Identifiable, Codable {
     /// 待办便签取第一个未完成任务并加进度, 全部完成时显示"全部完成"
     var title: String {
         if kind == .todo {
-            let items = todoItems
+            let items = todoItems.filter { !$0.text.trimmingCharacters(in: .whitespaces).isEmpty }
             if !items.isEmpty {
                 let done = items.filter(\.done).count
                 let current = items.first { !$0.done }?.text ?? "全部完成"
                 return "\(done)/\(items.count) · \(current)"
             }
+            return "空便签"
         }
         var first = ""
         for line in text.components(separatedBy: "\n") {
@@ -263,10 +269,31 @@ final class Note: ObservableObject, Identifiable, Codable {
         return first.isEmpty ? "空便签" : first
     }
 
+    func finishDraft() {
+        guard kind == .todo, !draftText.isEmpty || draftIndex != nil else { return }
+        let draft = draftText
+        let index = draftIndex ?? todoItems.count
+        if !draftText.isEmpty { draftText = "" }
+        if draftIndex != nil { draftIndex = nil }
+        insertTodo(draft, at: index)
+    }
+
+    func setPreview(_ enabled: Bool) {
+        finishDraft()
+        highlighterMode = false
+        isPreview = enabled
+    }
+
+    func setHighlighter(_ enabled: Bool) {
+        guard !enabled || (!isPreview && !isCollapsed) else { return }
+        if enabled { finishDraft() }
+        highlighterMode = enabled
+    }
+
     // Codable (手动实现, 因为 @Published 不能自动合成)
     enum CodingKeys: String, CodingKey {
         case id, text, kind, theme, mode, isPreview, isCollapsed, snap, highlights, bolds
-        case x, y, w, h, ex, ey, ew, eh, mw, mh
+        case x, y, w, h, ex, ey, ew, eh, mw, mh, draftText, draftIndex
     }
 
     convenience init(from decoder: Decoder) throws {
@@ -289,7 +316,7 @@ final class Note: ObservableObject, Identifiable, Codable {
         let textLength = (text as NSString).length
         func ranges(_ key: CodingKeys) throws -> [TextHighlight] {
             (try c.decodeIfPresent([TextHighlight].self, forKey: key) ?? [])
-                .filter { $0.location >= 0 && $0.length > 0 && NSMaxRange($0.range) <= textLength }
+                .filter { $0.location >= 0 && $0.length > 0 && $0.location <= textLength && $0.length <= textLength - $0.location }
         }
         self.init(
             id: try c.decode(UUID.self, forKey: .id),
@@ -305,6 +332,11 @@ final class Note: ObservableObject, Identifiable, Codable {
             frame: frame,
             expandedFrame: expanded
         )
+        if kind == .todo, let draft = try c.decodeIfPresent(String.self, forKey: .draftText) {
+            draftText = draft
+            draftIndex = try c.decodeIfPresent(Int.self, forKey: .draftIndex)
+            finishDraft()
+        }
         manualWidth = try c.decodeIfPresent(Bool.self, forKey: .mw) ?? false
         manualHeight = try c.decodeIfPresent(Bool.self, forKey: .mh) ?? false
     }
@@ -313,6 +345,10 @@ final class Note: ObservableObject, Identifiable, Codable {
         var c = encoder.container(keyedBy: CodingKeys.self)
         try c.encode(id, forKey: .id)
         try c.encode(text, forKey: .text)
+        if kind == .todo && !draftText.isEmpty {
+            try c.encode(draftText, forKey: .draftText)
+            try c.encodeIfPresent(draftIndex, forKey: .draftIndex)
+        }
         try c.encode(kind, forKey: .kind)
         try c.encode(theme, forKey: .theme)
         try c.encode(mode, forKey: .mode)
@@ -337,70 +373,90 @@ final class Note: ObservableObject, Identifiable, Codable {
 // MARK: - 待办事项读写
 // 待办便签把条目存在 text 里, 每行一条: "[ ] 内容" 或 "[x] 内容"
 
-struct TodoItem {
+struct TodoItem: Identifiable {
+    let id = UUID()
     var text: String
     var done: Bool
+    var contentRange = NSRange()
 }
 
 extension Note {
+    // ID 只在本次编辑中使用。插入、删除时保留其余行的编辑器和光标。
     var todoItems: [TodoItem] {
-        text.components(separatedBy: "\n").compactMap { line in
-            let t = line.trimmingCharacters(in: .whitespaces)
-            if t.isEmpty { return nil }
-            if t.hasPrefix("[x] ") || t.hasPrefix("[X] ") {
-                return TodoItem(text: String(t.dropFirst(4)), done: true)
-            }
-            if t.hasPrefix("[ ] ") {
-                return TodoItem(text: String(t.dropFirst(4)), done: false)
-            }
-            return TodoItem(text: t, done: false)
+        if let cachedTodos { return cachedTodos }
+        var offset = 0
+        let items = text.components(separatedBy: "\n").compactMap { line -> TodoItem? in
+            defer { offset += line.utf16.count + 1 }
+            let body = line.drop(while: { $0.isWhitespace })
+            guard !body.isEmpty else { return nil }
+            let done = body.hasPrefix("[x] ") || body.hasPrefix("[X] ")
+            let prefixed = done || body.hasPrefix("[ ] ")
+            // 允许编辑过程中出现空正文和末尾空格，否则会把标记当成正文。
+            let value = prefixed ? String(body.dropFirst(4)) : String(body)
+            let start = offset + line.utf16.count - value.utf16.count
+            return TodoItem(text: value, done: done,
+                            contentRange: NSRange(location: start, length: value.utf16.count))
         }
+        cachedTodos = items
+        return items
     }
 
-    /// 条目一增删改字, 后面所有条目在 text 里的位置就整体平移。
-    /// 高亮按「第几条 + 条内偏移」重新落位, 否则涂过的荧光会飘到别的字上。
     private func rebuildText(_ items: [TodoItem]) {
-        text = items
-            .map { "\($0.done ? "[x]" : "[ ]") \($0.text)" }
-            .joined(separator: "\n")
-    }
-
-    private func writeTodos(_ items: [TodoItem],
-                            keeping carried: (h: [HighlightAnchor], b: [HighlightAnchor])? = nil) {
-        let kept = carried ?? (h: anchors(of: highlights), b: anchors(of: bolds))
-        rebuildText(items)
-        let h = rebuilt(from: kept.h)
-        let b = rebuilt(from: kept.b)
-        if highlights != h { highlights = h }
-        if bolds != b { bolds = b }
-    }
-
-    private func rebuilt(from anchors: [HighlightAnchor]) -> [TextHighlight] {
-        var out: [TextHighlight] = []
-        for a in anchors {
-            guard let r = todoContentRange(a.item) else { continue }
-            let length = min(a.length, max(0, r.length - a.offset))
-            guard length > 0 else { continue }
-            out = out.adding(NSRange(location: r.location + a.offset, length: length))
+        var updated = items
+        var source = ""
+        var offset = 0
+        for i in updated.indices {
+            if i > 0 { source += "\n"; offset += 1 }
+            source += updated[i].done ? "[x] " : "[ ] "
+            let length = updated[i].text.utf16.count
+            updated[i].contentRange = NSRange(location: offset + 4, length: length)
+            source += updated[i].text
+            offset += 4 + length
         }
-        return out
+        text = source
+        cachedTodos = updated
     }
 
-    struct HighlightAnchor {
-        let item: Int, offset: Int, length: Int
+    // 以条目 ID 和条内偏移记录标记，插入、删除和撤销都不依赖旧行号。
+    private struct HighlightAnchor {
+        let item: UUID
+        let offset: Int
+        let length: Int
     }
 
-    private func anchors(of marks: [TextHighlight]) -> [HighlightAnchor] {
+    private func anchors(of marks: [TextHighlight], in items: [TodoItem]) -> [HighlightAnchor] {
         guard !marks.isEmpty else { return [] }
-        return todoItems.indices.flatMap { i -> [HighlightAnchor] in
-            guard let r = todoContentRange(i) else { return [] }
-            return marks.compactMap {
-                let overlap = NSIntersectionRange($0.range, r)
+        return items.flatMap { item in
+            marks.compactMap { mark -> HighlightAnchor? in
+                let overlap = NSIntersectionRange(mark.range, item.contentRange)
                 guard overlap.length > 0 else { return nil }
-                return HighlightAnchor(item: i, offset: overlap.location - r.location,
+                return HighlightAnchor(item: item.id, offset: overlap.location - item.contentRange.location,
                                        length: overlap.length)
             }
         }
+    }
+
+    private func writeTodos(_ items: [TodoItem], restoringHighlights: [HighlightAnchor] = [],
+                            restoringBolds: [HighlightAnchor] = []) {
+        let h = anchors(of: highlights, in: todoItems) + restoringHighlights
+        let b = anchors(of: bolds, in: todoItems) + restoringBolds
+        rebuildText(items)
+        guard !highlights.isEmpty || !bolds.isEmpty || !h.isEmpty || !b.isEmpty else { return }
+        let ranges = Dictionary(uniqueKeysWithValues: todoItems.map { ($0.id, $0.contentRange) })
+        func rebuilt(_ anchors: [HighlightAnchor]) -> [TextHighlight] {
+            var out: [TextHighlight] = []
+            for anchor in anchors {
+                guard let range = ranges[anchor.item] else { continue }
+                let length = min(anchor.length, range.length - anchor.offset)
+                guard length > 0 else { continue }
+                out = out.adding(NSRange(location: range.location + anchor.offset, length: length))
+            }
+            return out
+        }
+        let newHighlights = rebuilt(h)
+        let newBolds = rebuilt(b)
+        if highlights != newHighlights { highlights = newHighlights }
+        if bolds != newBolds { bolds = newBolds }
     }
 
     func toggleTodo(_ index: Int) {
@@ -415,72 +471,60 @@ extension Note {
     func setTodoText(_ index: Int, _ newText: String) {
         var items = todoItems
         guard items.indices.contains(index) else { return }
+        let range = items[index].contentRange
+        // 原始文本可能来自外部，保留其他行的空白和前缀，使编辑器的 UTF-16 平移仍有效。
+        let delta = newText.utf16.count - range.length
+        text = (text as NSString).replacingCharacters(in: range, with: newText)
         items[index].text = newText
-        rebuildText(items)
+        items[index].contentRange.length += delta
+        for i in (index + 1)..<items.count { items[i].contentRange.location += delta }
+        cachedTodos = items
     }
 
     func addTodo(_ itemText: String) { insertTodo(itemText, at: todoItems.count) }
 
     func insertTodo(_ itemText: String, at index: Int) {
-        let t = itemText.trimmingCharacters(in: .whitespaces)
-        guard !t.isEmpty else { return }
+        let additions = itemText.split(whereSeparator: { $0.isNewline })
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+            .map { TodoItem(text: $0, done: false) }
+        guard !additions.isEmpty else { return }
         var items = todoItems
         let at = min(max(0, index), items.count)
-        // 插入点及之后的条目整体后移一位, 它们的标记跟着走
-        func shifted(_ list: [HighlightAnchor]) -> [HighlightAnchor] {
-            list.map { HighlightAnchor(item: $0.item >= at ? $0.item + 1 : $0.item,
-                                       offset: $0.offset, length: $0.length) }
-        }
-        let carried = (h: shifted(anchors(of: highlights)), b: shifted(anchors(of: bolds)))
-        items.insert(TodoItem(text: t, done: false), at: at)
-        writeTodos(items, keeping: carried)
+        items.insert(contentsOf: additions, at: at)
+        writeTodos(items)
     }
 
-    func removeTodo(_ index: Int) {
+    func removeTodo(_ index: Int, undoManager: UndoManager? = nil) {
         var items = todoItems
         guard items.indices.contains(index) else { return }
-        // 删掉这条自己的标记, 它后面的条目整体前移一位
-        func dropped(_ list: [HighlightAnchor]) -> [HighlightAnchor] {
-            list.filter { $0.item != index }
-                .map { HighlightAnchor(item: $0.item > index ? $0.item - 1 : $0.item,
-                                       offset: $0.offset, length: $0.length) }
+        let removed = items.remove(at: index)
+        if let undoManager {
+            let h = anchors(of: highlights, in: [removed])
+            let b = anchors(of: bolds, in: [removed])
+            undoManager.registerUndo(withTarget: self) { [weak undoManager] note in
+                var current = note.todoItems
+                current.insert(removed, at: min(index, current.count))
+                note.writeTodos(current, restoringHighlights: h, restoringBolds: b)
+                undoManager?.registerUndo(withTarget: note) { [weak undoManager] target in
+                    if let i = target.todoItems.firstIndex(where: { $0.id == removed.id }) {
+                        target.removeTodo(i, undoManager: undoManager)
+                    }
+                }
+                undoManager?.setActionName("删除待办")
+            }
+            undoManager.setActionName("删除待办")
         }
-        let carried = (h: dropped(anchors(of: highlights)), b: dropped(anchors(of: bolds)))
-        items.remove(at: index)
-        writeTodos(items, keeping: carried)
+        writeTodos(items)
     }
 
     /// 外部按文字点名某条待办: 先找完全相同的, 否则要求只有一条包含它; 有歧义就不动
     func todoIndex(matching needle: String) -> Int? {
         let items = todoItems
-        if let i = items.firstIndex(where: { $0.text == needle }) { return i }
+        let exact = items.indices.filter { items[$0].text.trimmingCharacters(in: .whitespaces) == needle }
+        if !exact.isEmpty { return exact.count == 1 ? exact[0] : nil }
         let hits = items.indices.filter { items[$0].text.localizedCaseInsensitiveContains(needle) }
         return hits.count == 1 ? hits[0] : nil
-    }
-
-    /// 第 index 条待办的文字在 text 里的范围 (不含 "[ ] " 前缀和行首空格)
-    func todoContentRange(_ index: Int) -> NSRange? {
-        var offset = 0, item = 0
-        for line in text.components(separatedBy: "\n") {
-            let lineLength = (line as NSString).length
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-            if !trimmed.isEmpty {
-                if item == index {
-                    let lead = (line as NSString).range(of: trimmed).location
-                    var prefix = 0
-                    for p in ["[x] ", "[X] ", "[ ] "] where trimmed.hasPrefix(p) {
-                        prefix = 4
-                        break
-                    }
-                    let length = (trimmed as NSString).length - prefix
-                    guard length > 0 else { return nil }
-                    return NSRange(location: offset + lead + prefix, length: length)
-                }
-                item += 1
-            }
-            offset += lineLength + 1
-        }
-        return nil
     }
 
     /// 文字便签 Markdown 里的任务行: 按行号切换 "- [ ]" ↔ "- [x]"
@@ -488,13 +532,10 @@ extension Note {
         var lines = text.components(separatedBy: "\n")
         guard lines.indices.contains(lineIndex) else { return }
         let line = lines[lineIndex]
-        if let r = line.range(of: "- [ ] ") {
-            lines[lineIndex] = line.replacingCharacters(in: r, with: "- [x] ")
-        } else if let r = line.range(of: "- [x] ") ?? line.range(of: "- [X] ") {
-            lines[lineIndex] = line.replacingCharacters(in: r, with: "- [ ] ")
-        } else {
-            return
-        }
+        let body = line.drop(while: { $0.isWhitespace })
+        guard body.hasPrefix("- [ ] ") || body.hasPrefix("- [x] ") || body.hasPrefix("- [X] ") else { return }
+        let marker = line.index(body.startIndex, offsetBy: 3)
+        lines[lineIndex].replaceSubrange(marker...marker, with: line[marker] == " " ? "x" : " ")
         text = lines.joined(separator: "\n")
     }
 }
@@ -534,7 +575,7 @@ struct ArchivedNote: Codable, Identifiable {
         let textLength = (text as NSString).length
         func ranges(_ key: CodingKeys) throws -> [TextHighlight] {
             (try c.decodeIfPresent([TextHighlight].self, forKey: key) ?? [])
-                .filter { $0.location >= 0 && $0.length > 0 && NSMaxRange($0.range) <= textLength }
+                .filter { $0.location >= 0 && $0.length > 0 && $0.location <= textLength && $0.length <= textLength - $0.location }
         }
         highlights = try ranges(.highlights)
         bolds = try ranges(.bolds)
@@ -545,34 +586,44 @@ struct ArchivedNote: Codable, Identifiable {
 // MARK: - 存储
 
 final class NoteStore: ObservableObject {
-    static let shared = NoteStore()
+    static let shared = NoteStore(directory: FileManager.default.urls(
+        for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent("StickyNotes", isDirectory: true))
 
     private(set) var notes: [Note] = []
     @Published private(set) var archived: [ArchivedNote] = []
     private var cancellables: [UUID: AnyCancellable] = [:]
     private var saveWorkItem: DispatchWorkItem?
+    private(set) var isLoaded = false
+    var onWriteError: ((Error) -> Void)?
 
-    private var dir: URL {
-        let d = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("StickyNotes", isDirectory: true)
-        try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
-        return d
-    }
+    private let dir: URL
     private var fileURL: URL { dir.appendingPathComponent("notes.json") }
     private var historyURL: URL { dir.appendingPathComponent("history.json") }
 
-    func load() {
-        if let data = try? Data(contentsOf: fileURL),
-           let decoded = try? JSONDecoder().decode([Note].self, from: data) {
-            notes = decoded
-            notes.forEach(observe)
-        }
+    init(directory: URL) { dir = directory }
+
+    func load() throws {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        if let data = try? Data(contentsOf: historyURL),
-           let decoded = try? decoder.decode([ArchivedNote].self, from: data) {
-            archived = decoded
+        func read<T: Decodable>(_ type: T.Type, at url: URL) throws -> [T] {
+            do {
+                return try decoder.decode([T].self, from: Data(contentsOf: url))
+            } catch CocoaError.fileReadNoSuchFile {
+                return []
+            } catch {
+                throw NSError(domain: "StickyNotes", code: 1, userInfo: [
+                    NSLocalizedDescriptionKey: "无法读取 \(url.path)\n\(error.localizedDescription)"
+                ])
+            }
         }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let active = try read(Note.self, at: fileURL)
+        let history = try read(ArchivedNote.self, at: historyURL)
+        notes = active
+        archived = history
+        notes.forEach(observe)
+        isLoaded = true
     }
 
     func add(_ note: Note) {
@@ -581,42 +632,51 @@ final class NoteStore: ObservableObject {
         scheduleSave()
     }
 
-    func remove(_ note: Note) {
-        notes.removeAll { $0.id == note.id }
+    // 两个 JSON 无法同时原子替换。先保存目标副本，失败时宁可保留两份。
+    func archiveAndRemove(_ note: Note) -> Bool {
+        guard notes.contains(where: { $0 === note }) else { return false }
+        note.finishDraft()
+        if !note.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let item = ArchivedNote(id: UUID(), text: note.text, kind: note.kind,
+                                    theme: note.theme, highlights: note.highlights,
+                                    bolds: note.bolds, deletedAt: Date())
+            guard write([item] + archived, to: historyURL) else { return false }
+            archived.insert(item, at: 0)
+        }
+        let remaining = notes.filter { $0.id != note.id }
+        guard write(remaining, to: fileURL) else { return false }
+        notes = remaining
         cancellables[note.id] = nil
-        scheduleSave()
+        return true
     }
 
-    /// 删除时归档: 有内容的便签移入历史
-    func archive(_ note: Note) {
-        guard !note.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-        archived.insert(
-            ArchivedNote(id: UUID(), text: note.text, kind: note.kind,
-                         theme: note.theme, highlights: note.highlights,
-                         bolds: note.bolds, deletedAt: Date()),
-            at: 0)
-        saveHistory()
-    }
-
-    /// 从历史中取回 (返回归档内容, 由调用方重建便签)
-    func unarchive(_ id: UUID) -> ArchivedNote? {
-        guard let index = archived.firstIndex(where: { $0.id == id }) else { return nil }
-        let item = archived.remove(at: index)
-        saveHistory()
-        return item
+    func restore(_ id: UUID, frame: CGRect) -> Note? {
+        guard let item = archived.first(where: { $0.id == id }) else { return nil }
+        let note = Note(text: item.text, kind: item.kind, theme: item.theme,
+                        highlights: item.highlights, bolds: item.bolds, frame: frame)
+        guard write(notes + [note], to: fileURL) else { return nil }
+        notes.append(note)
+        observe(note)
+        removeArchived(id)
+        return note
     }
 
     func removeArchived(_ id: UUID) {
-        archived.removeAll { $0.id == id }
-        saveHistory()
+        let remaining = archived.filter { $0.id != id }
+        if write(remaining, to: historyURL) { archived = remaining }
     }
 
-    private func saveHistory() {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        encoder.dateEncodingStrategy = .iso8601
-        if let data = try? encoder.encode(archived) {
-            try? data.write(to: historyURL, options: .atomic)
+    private func write<T: Encodable>(_ items: [T], to url: URL) -> Bool {
+        guard isLoaded else { return false }
+        do {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            encoder.dateEncodingStrategy = .iso8601
+            try encoder.encode(items).write(to: url, options: .atomic)
+            return true
+        } catch {
+            onWriteError?(error)
+            return false
         }
     }
 
@@ -638,12 +698,9 @@ final class NoteStore: ObservableObject {
         try? token.write(to: dir.appendingPathComponent("mcp-ack"), atomically: true, encoding: .utf8)
     }
 
-    func saveNow() {
+    @discardableResult
+    func saveNow() -> Bool {
         saveWorkItem?.cancel()
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        if let data = try? encoder.encode(notes) {
-            try? data.write(to: fileURL, options: .atomic)
-        }
+        return write(notes, to: fileURL)
     }
 }
